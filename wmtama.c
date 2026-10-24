@@ -54,9 +54,8 @@
 
 /* Layout of the 64x64 dockapp, like classic dockapps: a 3px transparent margin
  * showing the window manager tile, a 1px bevel, and inside it (56x56) a row of
- * 4 icons, the 32x16 LCD and another row of 4 icons. The LCD is scaled to 56x28
- * (1.75x): pixels are 2px wide/high, except for 8 evenly spread columns and
- * 4 evenly spread rows that are 1px wide/high.
+ * 4 icons, the 32x16 LCD and another row of 4 icons. The LCD is scaled 1.75x to
+ * 56x28 with a filter (area by default), see compute_taps().
  */
 #define MARGIN				3
 #define BEVEL_MIN			MARGIN
@@ -70,6 +69,11 @@
 #define ICON_TOP_Y			4
 #define ICON_BOTTOM_Y			47
 static const int icon_x[4] = { 4, 18, 32, 46 };
+
+/* Number of colors between the unlit and lit pixel colors (both included)
+ * used by the LCD filter
+ */
+#define LCD_SHADES			17
 
 #define DEFAULT_COLOR_ON		"#40f040"
 #define DEFAULT_COLOR_OFF		"#0c300c"
@@ -95,6 +99,26 @@ static const int icon_x[4] = { 4, 18, 32, 46 };
 #define AUTOSAVE_PERIOD_US		60000000
 
 typedef enum {
+	FILTER_NEAREST,
+	FILTER_BILINEAR,
+	FILTER_AREA,
+} filter_t;
+
+static const char *filter_names[] = {
+	[FILTER_NEAREST] = "nearest",
+	[FILTER_BILINEAR] = "bilinear",
+	[FILTER_AREA] = "area",
+};
+
+/* A destination column/row blends 2 source columns/rows: src and src + 1,
+ * the latter with weight w1 (out of 256)
+ */
+typedef struct {
+	uint8_t src;
+	uint16_t w1;
+} tap_t;
+
+typedef enum {
 	SPEED_UNLIMITED = 0,
 	SPEED_1X = 1,
 	SPEED_10X = 10,
@@ -109,6 +133,10 @@ static Display *dpy;
 static Window win, iconwin;
 static Pixmap buffer;
 static GC gc_bg, gc_on, gc_off, gc_shadow, gc_highlight;
+static XImage *lcd_image;
+static unsigned long lcd_shades[LCD_SHADES];
+static filter_t filter = FILTER_AREA;
+static tap_t taps_x[LCD_DEST_WIDTH], taps_y[LCD_DEST_HEIGHT];
 static Atom wm_delete_window;
 static int x_fd;
 static Window prev_focus = None;
@@ -203,13 +231,6 @@ static void hal_sleep_until(timestamp_t ts)
 	}
 }
 
-static void fill_rects(GC gc, XRectangle *rects, int n)
-{
-	if (n > 0) {
-		XFillRectangles(dpy, buffer, gc, rects, n);
-	}
-}
-
 static void draw_icon(unsigned int icon, int x0, int y0)
 {
 	XPoint points[ICON_SIZE * ICON_SIZE];
@@ -250,34 +271,82 @@ static void redraw_window(void)
 	XFlush(dpy);
 }
 
+static void compute_taps(tap_t *taps, int src_size, int dest_size)
+{
+	double scale = (double) src_size / dest_size;
+	double u, a, b, w1;
+	int d, i0;
+
+	for (d = 0; d < dest_size; d++) {
+		switch (filter) {
+			case FILTER_NEAREST:
+				/* Source pixel under the center of the destination pixel */
+				i0 = (int) ((d + 0.5) * scale);
+				w1 = 0;
+				break;
+
+			case FILTER_BILINEAR:
+			default:
+				/* Linear interpolation between the centers of the 2 closest source pixels */
+				u = (d + 0.5) * scale - 0.5;
+				if (u < 0) {
+					u = 0;
+				}
+				i0 = (int) u;
+				w1 = u - i0;
+				break;
+
+			case FILTER_AREA:
+				/* Fraction of the destination pixel covered by each source pixel */
+				a = d * scale;
+				b = (d + 1) * scale;
+				i0 = (int) a;
+				w1 = (b - (i0 + 1) > 1e-9) ? (b - (i0 + 1)) / scale : 0;
+				break;
+		}
+
+		if (i0 >= src_size - 1) {
+			i0 = src_size - 1;
+			w1 = 0;
+		}
+
+		taps[d].src = i0;
+		taps[d].w1 = (uint16_t) (w1 * 256 + 0.5);
+	}
+}
+
+static void draw_lcd(void)
+{
+	int x, y;
+
+	for (y = 0; y < LCD_DEST_HEIGHT; y++) {
+		const bool_t *row0 = matrix_buffer[taps_y[y].src];
+		const bool_t *row1 = matrix_buffer[taps_y[y].w1 ? taps_y[y].src + 1 : taps_y[y].src];
+		uint32_t wy1 = taps_y[y].w1, wy0 = 256 - wy1;
+
+		for (x = 0; x < LCD_DEST_WIDTH; x++) {
+			unsigned int i0 = taps_x[x].src;
+			unsigned int i1 = taps_x[x].w1 ? i0 + 1 : i0;
+			uint32_t wx1 = taps_x[x].w1, wx0 = 256 - wx1;
+			/* Lit fraction of the pixel, out of 65536 */
+			uint32_t v = (row0[i0] * wx0 + row0[i1] * wx1) * wy0 + (row1[i0] * wx0 + row1[i1] * wx1) * wy1;
+
+			XPutPixel(lcd_image, x, y, lcd_shades[(v * (LCD_SHADES - 1) + 32768) >> 16]);
+		}
+	}
+
+	XPutImage(dpy, buffer, gc_bg, lcd_image, 0, 0, LCD_X, LCD_Y, LCD_DEST_WIDTH, LCD_DEST_HEIGHT);
+}
+
 static void render(void)
 {
-	XRectangle on[LCD_WIDTH * LCD_HEIGHT], off[LCD_WIDTH * LCD_HEIGHT];
-	int n_on = 0, n_off = 0;
-	unsigned int i, j;
+	unsigned int i;
 
 	XFillRectangle(dpy, buffer, gc_bg, 0, 0, DOCKAPP_SIZE, DOCKAPP_SIZE);
 	draw_bevel();
 
 	/* Dot matrix */
-	for (j = 0; j < LCD_HEIGHT; j++) {
-		for (i = 0; i < LCD_WIDTH; i++) {
-			XRectangle *r = matrix_buffer[j][i] ? &on[n_on++] : &off[n_off++];
-			/* Nearest neighbor: columns/rows get 2px or 1px, evenly spread */
-			int x0 = (i * LCD_DEST_WIDTH + LCD_WIDTH/2) / LCD_WIDTH;
-			int x1 = ((i + 1) * LCD_DEST_WIDTH + LCD_WIDTH/2) / LCD_WIDTH;
-			int y0 = (j * LCD_DEST_HEIGHT + LCD_HEIGHT/2) / LCD_HEIGHT;
-			int y1 = ((j + 1) * LCD_DEST_HEIGHT + LCD_HEIGHT/2) / LCD_HEIGHT;
-
-			r->x = LCD_X + x0;
-			r->y = LCD_Y + y0;
-			r->width = x1 - x0;
-			r->height = y1 - y0;
-		}
-	}
-
-	fill_rects(gc_off, off, n_off);
-	fill_rects(gc_on, on, n_on);
+	draw_lcd();
 
 	/* Icons */
 	for (i = 0; i < ICON_NUM; i++) {
@@ -604,20 +673,41 @@ static void log_shape(Window w)
 	hal_log(LOG_INFO, "Icon window 0x%lx: bounding shape %s %ux%u%+d%+d\n", w, b_shaped ? "set" : "NOT set", bw, bh, bx, by);
 }
 
-static GC create_gc(const char *color_name)
+static GC create_gc(const char *color_name, XColor *color)
 {
-	XColor color;
 	XGCValues values;
 	Colormap cmap = DefaultColormap(dpy, DefaultScreen(dpy));
 
-	if (!XParseColor(dpy, cmap, color_name, &color) || !XAllocColor(dpy, cmap, &color)) {
+	if (!XParseColor(dpy, cmap, color_name, color) || !XAllocColor(dpy, cmap, color)) {
 		fprintf(stderr, "Cannot allocate color \"%s\", using white\n", color_name);
-		color.pixel = WhitePixel(dpy, DefaultScreen(dpy));
+		color->pixel = WhitePixel(dpy, DefaultScreen(dpy));
+		color->red = color->green = color->blue = 0xFFFF;
 	}
 
-	values.foreground = color.pixel;
+	values.foreground = color->pixel;
 	values.graphics_exposures = False;
 	return XCreateGC(dpy, buffer, GCForeground | GCGraphicsExposures, &values);
+}
+
+static void alloc_lcd_shades(const XColor *off, const XColor *on)
+{
+	Colormap cmap = DefaultColormap(dpy, DefaultScreen(dpy));
+	XColor color;
+	int i;
+
+	for (i = 0; i < LCD_SHADES; i++) {
+		color.red = off->red + ((int) on->red - off->red) * i / (LCD_SHADES - 1);
+		color.green = off->green + ((int) on->green - off->green) * i / (LCD_SHADES - 1);
+		color.blue = off->blue + ((int) on->blue - off->blue) * i / (LCD_SHADES - 1);
+		color.flags = DoRed | DoGreen | DoBlue;
+
+		if (XAllocColor(dpy, cmap, &color)) {
+			lcd_shades[i] = color.pixel;
+		} else {
+			/* Out of colors (8-bit display), fall back to the closest end */
+			lcd_shades[i] = (i < LCD_SHADES / 2) ? off->pixel : on->pixel;
+		}
+	}
 }
 
 static bool_t x_init(const char *display_name, const char *color_on, const char *color_off, const char *color_bg, int argc, char **argv)
@@ -627,6 +717,7 @@ static bool_t x_init(const char *display_name, const char *color_on, const char 
 	XClassHint class_hint;
 	XTextProperty name;
 	char *app_name = APP_NAME;
+	XColor on, off, color;
 	Window root;
 	int screen;
 	long mask = ExposureMask | ButtonPressMask | ButtonReleaseMask | KeyPressMask | KeyReleaseMask |
@@ -655,11 +746,19 @@ static bool_t x_init(const char *display_name, const char *color_on, const char 
 	win = XCreateSimpleWindow(dpy, root, 0, 0, DOCKAPP_SIZE, DOCKAPP_SIZE, 0, BlackPixel(dpy, screen), BlackPixel(dpy, screen));
 	buffer = XCreatePixmap(dpy, win, DOCKAPP_SIZE, DOCKAPP_SIZE, DefaultDepth(dpy, screen));
 
-	gc_bg = create_gc(color_bg);
-	gc_on = create_gc(color_on);
-	gc_off = create_gc(color_off);
-	gc_shadow = create_gc(COLOR_SHADOW);
-	gc_highlight = create_gc(COLOR_HIGHLIGHT);
+	gc_bg = create_gc(color_bg, &color);
+	gc_on = create_gc(color_on, &on);
+	gc_off = create_gc(color_off, &off);
+	gc_shadow = create_gc(COLOR_SHADOW, &color);
+	gc_highlight = create_gc(COLOR_HIGHLIGHT, &color);
+
+	alloc_lcd_shades(&off, &on);
+	compute_taps(taps_x, LCD_WIDTH, LCD_DEST_WIDTH);
+	compute_taps(taps_y, LCD_HEIGHT, LCD_DEST_HEIGHT);
+
+	lcd_image = XCreateImage(dpy, DefaultVisual(dpy, screen), DefaultDepth(dpy, screen), ZPixmap, 0, NULL,
+		LCD_DEST_WIDTH, LCD_DEST_HEIGHT, 32, 0);
+	lcd_image->data = malloc(lcd_image->bytes_per_line * LCD_DEST_HEIGHT);
 
 	XSetWMNormalHints(dpy, win, &size_hints);
 	XStringListToTextProperty(&app_name, 1, &name);
@@ -733,6 +832,7 @@ static bool_t x_init(const char *display_name, const char *color_on, const char 
 
 static void x_release(void)
 {
+	XDestroyImage(lcd_image);
 	XFreeGC(dpy, gc_bg);
 	XFreeGC(dpy, gc_on);
 	XFreeGC(dpy, gc_off);
@@ -828,6 +928,7 @@ static void usage(FILE *fp, char **argv)
 		"\t-b | --bell                   Ring the X bell when the Tamagotchi beeps\n"
 		"\t     --on <color>             Color of the lit pixels (default is "DEFAULT_COLOR_ON")\n"
 		"\t     --off <color>            Color of the unlit pixels (default is "DEFAULT_COLOR_OFF")\n"
+		"\t     --filter <name>          LCD scaling filter: area (default), bilinear or nearest\n"
 		"\t     --bg <color>             Background color (default is "DEFAULT_COLOR_BG")\n"
 		"\t-v | --verbose                Show information messages\n"
 		"\t-h | --help                   Print this message\n\n"
@@ -841,6 +942,7 @@ static const char short_options[] = "r:s:nd:wFbvh";
 
 enum {
 	OPT_ON = 256,
+	OPT_FILTER,
 	OPT_OFF,
 	OPT_BG,
 };
@@ -854,6 +956,7 @@ static const struct option long_options[] = {
 	{"no-focus", no_argument, NULL, 'F'},
 	{"bell", no_argument, NULL, 'b'},
 	{"on", required_argument, NULL, OPT_ON},
+	{"filter", required_argument, NULL, OPT_FILTER},
 	{"off", required_argument, NULL, OPT_OFF},
 	{"bg", required_argument, NULL, OPT_BG},
 	{"verbose", no_argument, NULL, 'v'},
@@ -922,6 +1025,19 @@ int main(int argc, char **argv)
 
 			case OPT_OFF:
 				color_off = optarg;
+				break;
+
+			case OPT_FILTER:
+				for (filter = 0; filter < sizeof(filter_names)/sizeof(filter_names[0]); filter++) {
+					if (!strcmp(optarg, filter_names[filter])) {
+						break;
+					}
+				}
+				if (filter == sizeof(filter_names)/sizeof(filter_names[0])) {
+					fprintf(stderr, "Unknown filter \"%s\"\n", optarg);
+					usage(stderr, argv);
+					exit(EXIT_FAILURE);
+				}
 				break;
 
 			case OPT_BG:

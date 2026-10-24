@@ -21,9 +21,14 @@ for the LCD and the 8 status/command icons, so that it stays readable at 64x64.
 ```
 
 Like classic dockapps, the tile shows around a sunken 56x56 panel. The LCD is
-32x16 and every column is used (clock, status screens...), so it is scaled 1.75x
-with nearest neighbor: pixels are 2px wide/high, except for 8 evenly spread
-columns and 4 evenly spread rows that are 1px wide/high.
+32x16 and every column is used (clock, status screens...), so it is scaled 1.75x,
+with a filter blending the lit and unlit colors (17 shades) to keep the pixels
+evenly sized:
+
+- `area` (default): each screen pixel gets the fraction of lit LCD area it
+  covers. Sharp, with at most one blended pixel on each edge.
+- `bilinear`: smooth, but soft edges.
+- `nearest`: no blending, crisp but uneven (some LCD pixels are 1px wide/high).
 
 ## Building
 
@@ -83,6 +88,7 @@ Short clicks/key presses are stretched to 100 ms, otherwise the ROM may miss the
 -b | --bell            Ring the X bell when the Tamagotchi beeps
      --on <color>      Color of the lit pixels (default #40f040)
      --off <color>     Color of the unlit pixels (default #0c300c)
+     --filter <name>   LCD scaling filter: area (default), bilinear or nearest
      --bg <color>      Background color (default #000000)
 -v | --verbose         Show information messages
 ```
